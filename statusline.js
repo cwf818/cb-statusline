@@ -15,9 +15,11 @@ const crypto = require("crypto");
 
 // ---------------------------------------------------------------------------
 // 账号积分: 调 billing 接口查剩余积分与到期
-//   token 优先取当前进程的 CODEBUDDY_AUTH_TOKEN (即 CodeBuddy 实际使用的账号);
-//   未设置时兜底读 ~/.codebuddy/settings.json 的 env.CODEBUDDY_AUTH_TOKEN
-//   (CLI 的 env 配置源, 与真实账号一致; 避免首帧回退到别的产品账号)。
+//   token 依次检索, 命中即返回:
+//     1) 当前进程的 CODEBUDDY_AUTH_TOKEN (CodeBuddy 实际使用的账号);
+//     2) ~/.codebuddy/settings.json 的 env.CODEBUDDY_AUTH_TOKEN (CLI 的 env 配置源);
+//     3) 桌面端登录态 Tencent-Cloud.coding-copilot.info (新版);
+//     4) 同目录 workbuddy-desktop.info (旧版桌面登录态)。
 //   base/X-Domain 由 token 的 JWT iss 决定。
 // ---------------------------------------------------------------------------
 const CREDITS_CACHE = path.join(os.homedir(), ".codebuddy", "statusline-credits.json");
@@ -27,6 +29,12 @@ const CREDITS_TTL = 5 * 60 * 1000;
 const CREDITS_SCHEMA = 1;
 const CREDITS_KEEP_MS = 24 * 3600 * 1000; // 写入时清理超过 24h 的桶
 const SETTINGS_FILE = path.join(os.homedir(), ".codebuddy", "settings.json");
+// 桌面端登录态文件: 新版 Tencent-Cloud.coding-copilot.info, 旧版 workbuddy-desktop.info
+const AUTH_DIR = path.join(os.homedir(), "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth");
+const AUTH_FILES = [
+  path.join(AUTH_DIR, "Tencent-Cloud.coding-copilot.info"),
+  path.join(AUTH_DIR, "workbuddy-desktop.info"),
+];
 // 商品码与 workbuddy-switch 同源: 前 5 个为免费包, 后 6 个为付费包
 const FREE_PACKAGE_CODES = ["TCACA_code_008_cfWoLwvjU4", "TCACA_code_007_nzdH5h4Nl0", "TCACA_code_028_NtpWi0jzXs", "TCACA_code_029_6wCGEWquYy", "TCACA_code_030_BjSt89qTvr"];
 const PAID_PACKAGE_CODES = ["TCACA_code_002_AkiJS3ZHF5", "TCACA_code_023_4xbGhMrE6q", "TCACA_code_026_BaESVICNoi", "TCACA_code_027_0FCGVA6vSa", "TCACA_code_009_0XmEQc2xOf", "TCACA_code_038_OhvqZtiPKr"];
@@ -67,15 +75,25 @@ function pkgExpire(p) {
   return isNaN(t) ? null : t;
 }
 
-// 取 token: 优先当前进程的 CODEBUDDY_AUTH_TOKEN (CodeBuddy 实际账号),
-//   兜底读 ~/.codebuddy/settings.json 的 env.CODEBUDDY_AUTH_TOKEN (首帧 CLI 尚未注入 env 时)
+// 取 token: 进程 env -> settings.json env -> 两个桌面登录态文件, 依次检索命中即返回
+//   文件缺失或解析失败都继续下一路, 不中断后续检索
 function readToken() {
   const env = process.env.CODEBUDDY_AUTH_TOKEN;
   if (env) return env;
   try {
     const j = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8"));
-    return (j.env && j.env.CODEBUDDY_AUTH_TOKEN) || null;
-  } catch { return null; }
+    const t = j.env && j.env.CODEBUDDY_AUTH_TOKEN;
+    if (t) return t;
+  } catch { /* 继续下一路 */ }
+  for (const file of AUTH_FILES) {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, "utf8"));
+      const a = j.auth || j;
+      const t = a.accessToken || a.access_token;
+      if (t) return t;
+    } catch { /* 文件缺失或解析失败, 继续下一路 */ }
+  }
+  return null;
 }
 // 解码 JWT payload (不验签), 取 iss 以决定请求 base / X-Domain
 function jwtPayload(token) {
