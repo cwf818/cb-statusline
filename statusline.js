@@ -3,7 +3,8 @@
 //   模型 + 目录 + Git + 会话 token 量 + 上下文窗口(已用/总量) + 账号积分
 //   + 缓存命中率 ch (逐调用汇总自 transcript, 见 transcriptCacheStats)
 //   + 内存使用率 (系统 RAM 占用, 见 memInfo)
-// 由 statusline.cmd 经 node 调用; CodeBuddy 通过 stdin 传入会话 JSON。
+// 由 CodeBuddy 按 statusLine 配置调用 (Windows: statusline.cmd; Linux/macOS: statusline.sh 或直接 node);
+// CodeBuddy 通过 stdin 传入会话 JSON。
 // 积分段: 读本地缓存(5min TTL), 过期时同进程内联刷新(2.5s 超时兜底)。
 "use strict";
 
@@ -30,10 +31,23 @@ const CREDITS_SCHEMA = 1;
 const CREDITS_KEEP_MS = 24 * 3600 * 1000; // 写入时清理超过 24h 的桶
 const SETTINGS_FILE = path.join(os.homedir(), ".codebuddy", "settings.json");
 // 桌面端登录态文件: 新版 Tencent-Cloud.coding-copilot.info, 旧版 workbuddy-desktop.info
-const AUTH_DIR = path.join(os.homedir(), "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth");
+//   数据目录随平台而异 (VS Code 系扩展的 Paths.appData 口径):
+//     Windows: %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth
+//     Linux:   $XDG_DATA_HOME (默认 ~/.local/share)/CodeBuddyExtension/Data/Public/auth
+//     macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+function authDir() {
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    return path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "CodeBuddyExtension", "Data", "Public", "auth");
+  }
+  if (process.platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "CodeBuddyExtension", "Data", "Public", "auth");
+  }
+  return path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "CodeBuddyExtension", "Data", "Public", "auth");
+}
 const AUTH_FILES = [
-  path.join(AUTH_DIR, "Tencent-Cloud.coding-copilot.info"),
-  path.join(AUTH_DIR, "workbuddy-desktop.info"),
+  path.join(authDir(), "Tencent-Cloud.coding-copilot.info"),
+  path.join(authDir(), "workbuddy-desktop.info"),
 ];
 // 商品码与 workbuddy-switch 同源: 前 5 个为免费包, 后 6 个为付费包
 const FREE_PACKAGE_CODES = ["TCACA_code_008_cfWoLwvjU4", "TCACA_code_007_nzdH5h4Nl0", "TCACA_code_028_NtpWi0jzXs", "TCACA_code_029_6wCGEWquYy", "TCACA_code_030_BjSt89qTvr"];
@@ -320,7 +334,7 @@ function runStatusline() {
     try { d = JSON.parse(input); } catch {}
 
     const model = (d.model && (d.model.display_name || d.model.id)) || "codebuddy";
-    const dir = (d.workspace && (d.workspace.current_dir || d.workspace.project_dir)) || "";
+    const dir = (d.workspace && (d.workspace.current_dir || d.workspace.project_dir)) || d.cwd || "";
     const cw = d.context_window || {};
 
     // ANSI 颜色
@@ -336,6 +350,8 @@ function runStatusline() {
     //      不会清掉 dim —— 于是每行*首个词*会被压暗一半 (第二词起被前一词的 \x1b[0m
     //      复位救回)。每个词前置 \x1b[0m 复位即可清掉行首继承的 dim。
     const paint = (col, s) => s.split(" ").map((w) => `${NC}${col}${w}${NC}`).join(" ");
+    // Linux 终端下窄符号与数值贴得太紧, 图标后补一个空格; 其他平台保持原样
+    const ICON_GAP = process.platform === "linux" ? " " : "";
 
     // token 数格式化: 1234 -> 1.2K  2345678 -> 2.3M
     const fmtTok = (n) => {
@@ -353,12 +369,17 @@ function runStatusline() {
     const ORANGE = "\x1b[38;5;208m";
     let gitInfo = "";
     const { execSync } = require("child_process");
+    // git 必须显式指定 cwd: 状态行进程的工作目录不一定等于会话目录
+    // (Linux/macOS 下 shell 可能在 $HOME 或用户上次所在目录执行)
+    const gitCwd = dir && fs.existsSync(dir) ? dir : process.cwd();
     try {
-      execSync("git rev-parse --git-dir", { stdio: "ignore" });
-      const branch = execSync("git branch --show-current", { encoding: "utf8" }).trim();
+      execSync("git rev-parse --git-dir", { cwd: gitCwd, stdio: "ignore" });
+      const branch = execSync("git branch --show-current", { cwd: gitCwd, encoding: "utf8" }).trim();
       if (branch) {
+        // 用 status --porcelain -uno 判脏: 等价于只比较已跟踪改动,
+        // 且在没有提交的新仓库里不会因 HEAD 不存在而误判为 dirty
         let dirty = false;
-        try { execSync("git diff-index --quiet HEAD --", { stdio: "ignore" }); } catch { dirty = true; }
+        try { dirty = execSync("git status --porcelain -uno", { cwd: gitCwd, encoding: "utf8" }).trim() !== ""; } catch { dirty = false; }
         gitInfo = ` ${paint(dirty ? ORANGE : GREEN, `\u2387 ${branch}${dirty ? "*" : ""}`)}`;
       }
     } catch {}
@@ -387,7 +408,7 @@ function runStatusline() {
       // 图标即水位表: 填充面积随占用档单调递增 (25/50/75/100%)
       //   选用均为 N(窄)字宽的圆族符号, 在中文终端下不撑成 2 格
       const CTX_ICON = ["\u25D4", "\u25D3", "\u25D5", "\u2B24"]; // ◔ ◓ ◕ ⬤
-      ctxInfo = ` ${paint(col, `${CTX_ICON[tier]}${ut}`)}`;
+      ctxInfo = ` ${paint(col, `${CTX_ICON[tier]}${ICON_GAP}${ut}`)}`;
     }
 
     // 会话累计 token (total_input 含缓存读+写)
@@ -401,7 +422,7 @@ function runStatusline() {
     const cs = d.transcript_path ? transcriptCacheStats(d.transcript_path) : null;
     if (cs && cs.prompt > 0) {
       const ch = (cs.hit / cs.prompt) * 100;
-      hitInfo = ` ${paint(chColor(ch), `◉${ch.toFixed(1)}%`)}`;
+      hitInfo = ` ${paint(chColor(ch), `◉${ICON_GAP}${ch.toFixed(1)}%`)}`;
     }
 
     // 内存使用率: 系统 RAM 占用 = (total - free) / total, 格式 ⬓80%
@@ -416,7 +437,7 @@ function runStatusline() {
         : memPct < 80 ? "\x1b[38;5;220m"
         : memPct < 90 ? "\x1b[38;5;208m"
         : "\x1b[38;5;196m";
-      memInfo = ` ${paint(memCol, `\u2B13${Math.round(memPct)}%`)}`;
+      memInfo = ` ${paint(memCol, `\u2B13${ICON_GAP}${Math.round(memPct)}%`)}`;
     }
 
     // 会话 token 量: 累计输入↑ / 输出↓; 实验开关下在输出后追加估算速度 @Ntps
@@ -425,7 +446,7 @@ function runStatusline() {
       const tps = calcSpeedTps(d);
       if (tps != null && Math.round(tps) >= 1) tpsStr = `@${Math.round(tps)}tps`;
     }
-    const tokInfo = tIn > 0 || tOut > 0 ? ` ${paint(MAGENTA, `\u2191${fmtTok(tIn)} \u2193${fmtTok(tOut)}${tpsStr}`)}` : "";
+    const tokInfo = tIn > 0 || tOut > 0 ? ` ${paint(MAGENTA, `\u2191${ICON_GAP}${fmtTok(tIn)} \u2193${ICON_GAP}${fmtTok(tOut)}${tpsStr}`)}` : "";
 
     // 账号积分段: 读缓存; 缓存过期则内联刷新 (2.5s 超时兜底)
     //   内容 ✦总额度·最近到期天数; 临期(<=7天)时展开为 ✦总额度·最近到期额度·天数
@@ -466,18 +487,18 @@ function runStatusline() {
         let seg;
         if (days != null && days <= 7 && near != null) {
           seg = near === total
-            ? paint(RED, `✦${near}·${days}d`)
-            : paint(YELLOW, `✦${total}`) + paint(RED, `·${near}·${days}d`);
+            ? paint(RED, `✦${ICON_GAP}${near}·${days}d`)
+            : paint(YELLOW, `✦${ICON_GAP}${total}`) + paint(RED, `·${near}·${days}d`);
         } else {
           const col = days != null && days <= 30 ? YELLOW : GREEN;
-          seg = paint(col, `✦${total}${days != null ? `·${days}d` : ""}`);
+          seg = paint(col, `✦${ICON_GAP}${total}${days != null ? `·${days}d` : ""}`);
         }
         credInfo = ` ${seg}`;
       } else {
         // stale: 数据过期时长 (缓存抓取时间距今)
         const age = Date.now() - cache.ts;
         const ageStr = age >= 3600000 ? `${Math.floor(age / 3600000)}h` : age >= 60000 ? `${Math.floor(age / 60000)}m` : `${Math.floor(age / 1000)}s`;
-        credInfo = ` ${paint(GRAY, `✦${Math.round(cache.remain)}·${ageStr}`)}`;
+        credInfo = ` ${paint(GRAY, `✦${ICON_GAP}${Math.round(cache.remain)}·${ageStr}`)}`;
       }
     }
 

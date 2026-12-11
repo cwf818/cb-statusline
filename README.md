@@ -60,18 +60,28 @@ CodeBuddy Code 自定义状态栏(statusline)脚本。
 
 ## 部署
 
-1. 将 `statusline.js` 复制到 `~/.codebuddy/`（`statusline.cmd` / `statusline.sh` 所在处），然后让 CodeBuddy 把它配置为statusline（推荐）。或者，在 CodeBuddy 的 `~/.codebuddy/config.json` 中添加：
+1. 将 `statusline.js` 复制到 `~/.codebuddy/`，然后在 `~/.codebuddy/settings.json` 中登记（也可以运行 `/statusline` 让它代填）：
 
 ```json
 "statusLine": {
-  "_comment": "调用 statusline.js 脚本，也可以封装到statusline.cmd / statusline.sh 中调用",
-  "command": "node /path/to/statusline.js",
   "type": "command",
-  "padding": 0,
+  "command": "node /home/you/.codebuddy/statusline.js",
+  "padding": 0
 },
 ```
 
-2. CodeBuddy 状态栏的 Status hook 会自动调用；无需重启。
+   - `command` 由系统 shell 执行，`node` 需在该 shell 的 PATH 中；nvm 等环境下非交互 shell 可能找不到，建议填 `which node` 的绝对路径。
+   - 路径用绝对路径；`~` 在 shell 里能展开，但写全路径更稳。
+   - Linux/macOS 也可 `chmod +x ~/.codebuddy/statusline.js` 后直接把脚本路径填进 `command`（已带 `#!/usr/bin/env node`）。
+   - Windows 填 `node "C:/Users/you/.codebuddy/statusline.js"` 即可，无需 `statusline.cmd`。
+
+2. 保存后状态栏随对话自动刷新，无需重启。
+
+3. 自检：
+
+```bash
+echo '{"model":{"display_name":"测试"},"workspace":{"current_dir":"'$PWD'"}}' | node ~/.codebuddy/statusline.js
+```
 
 ## 积分缓存
 
@@ -81,7 +91,9 @@ CodeBuddy Code 自定义状态栏(statusline)脚本。
 
 ## 安全
 
-积分查询直接使用环境变量中的 CODEBUDDY_AUTH_TOKEN，兜底使用 WorkBuddy 的 AuthToken 文件（需安装 WorkBuddy），不需要提供额外的 Cookie 或 Token。
+积分查询直接使用环境变量中的 CODEBUDDY_AUTH_TOKEN，兜底依次读 `~/.codebuddy/settings.json` 的 `env.CODEBUDDY_AUTH_TOKEN` 和桌面端登录态文件（需安装 WorkBuddy），不需要提供额外的 Cookie 或 Token。
+
+登录态文件位置随平台：Windows `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth`；Linux `$XDG_DATA_HOME/CodeBuddyExtension/Data/Public/auth`（默认 `~/.local/share/...`）；macOS `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth`。
 
 Token 仅用于查询积分信息，仅发送到 Token 自带的签发域名（兜底为 codebuddy.cn），未发送到任何第三方。
 
